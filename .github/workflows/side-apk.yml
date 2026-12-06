@@ -1,0 +1,108 @@
+# Builds a side-installable arm64 APK on a GitHub-hosted runner.
+#
+# Why this exists: release-apk.yml targets a self-hosted runner (its keystore and companion
+# pack live there), so a fork with no access to that runner had no way to produce a testable
+# APK. This builds the same runtime and the same `--side` package on ubuntu-24.04 and uploads
+# the APK plus its checksum.
+#
+# The side package is `...dsh_app.test` with its own data directory: it installs next to the
+# official app and never touches it. It is debug-signed, which is what a side build is for.
+name: Side APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['fix/fail-open-boot']
+    paths:
+      - 'app/**'
+      - 'runtime/**'
+      - 'packages/**'
+      - 'sdk/**'
+      - 'tooling/**'
+      - '.github/workflows/side-apk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: side-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_VERSION: 24.22.1
+  GRADLE_VERSION: 9.3.1
+  TZ: Asia/Shanghai
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Same verified downloads as Runtime: a stale cache is harmless, every input is hashed.
+      - name: Restore the runtime download cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+
+      - name: Build the arm64 runtime
+        run: runtime/build-runtime.sh arm64-v8a
+
+      - name: Check the runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Save the runtime download cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # The toolchain the repo pins. setup-toolchain.sh installs into DEV_ROOT and writes
+      # tooling/env.sh with the matching JAVA_HOME/ANDROID_HOME/PATH; we source that file
+      # rather than guessing the layout here.
+      - name: Install the Android toolchain
+        env:
+          DEV_ROOT: ${{ runner.temp }}/dev
+        run: bash tooling/setup-toolchain.sh
+
+      - name: Build the side APK
+        env:
+          DSH_SIDE_BUILD: 1
+        run: |
+          set -euo pipefail
+          source tooling/env.sh
+          bash tooling/build-apk.sh --side --no-star
+
+      - name: Collect the APK and its checksum
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # flutter-apk/ can hold a truncated copy (the AGP output is authoritative), so
+          # take every candidate, verify structure, and keep the valid ones.
+          shopt -s nullglob
+          found=0
+          for apk in app/build/app/outputs/flutter-apk/*.apk app/build/app/outputs/apk/*/*.apk; do
+            if unzip -tq "$apk" >/dev/null 2>&1; then
+              cp "$apk" dist/
+              found=$((found + 1))
+            else
+              echo "skipping structurally invalid APK: $apk" >&2
+            fi
+          done
+          [ "$found" -gt 0 ] || { echo "no valid APK produced" >&2; exit 1; }
+          (cd dist && sha256sum *.apk > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: side-apk-arm64
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error

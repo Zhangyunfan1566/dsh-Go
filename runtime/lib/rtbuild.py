@@ -32,6 +32,10 @@ DSH_GO_BRIDGE = "/opt/dsh-go/dsh-go-bridge"
 # runtime/boot/boot-cache.mjs: path cache for `dsh web` while it boots, preloaded by the dsh shim.
 BOOT_CACHE = "/opt/dsh-go/boot-cache.mjs"
 BOOT_CACHE_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "boot", "boot-cache.mjs")
+# runtime/boot/preflight.mjs: quarantines invalid profile overlays before `dsh web` reads them
+# (fail-open). Safe mode re-reads the same files, so this runs for every launch mode.
+PREFLIGHT = "/opt/dsh-go/preflight.mjs"
+PREFLIGHT_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "boot", "preflight.mjs")
 DIRECT_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "direct")
 PNPM_BINS = {"pnpm": "pnpm.mjs", "pnpx": "pnpx.mjs", "pn": "pnpm.mjs", "pnx": "pnpx.mjs"}
 # Only these app-owned paths may change during an engine upgrade. Python (including
@@ -1044,6 +1048,8 @@ def overlay_entries(runtime_info, with_python=False, with_pnpm=False, with_bridg
     # and DSH resolves the read-only /opt tree thousands of times while it boots.
     with open(BOOT_CACHE_SRC, "rb") as src:
         E[BOOT_CACHE.lstrip("/")] = Entry("file", 0o644, data=src.read(), origin="overlay")
+    with open(PREFLIGHT_SRC, "rb") as src:
+        E[PREFLIGHT.lstrip("/")] = Entry("file", 0o644, data=src.read(), origin="overlay")
     # Immutable direct-engine input; Android's per-install path config and
     # wrappers live separately under opt/dsh-app/direct.
     for name in sorted(os.listdir(DIRECT_SRC)):
@@ -1765,6 +1771,11 @@ def launch_template():
     ] + guest_env + [
         "{GUEST_ENV}",
         "/bin/sh", "-c",
+        # Fail-open guard: rename aside any overlay the engine cannot parse. A bad
+        # cordis.patch.yml used to stop every profile (safe mode re-parses it too), which
+        # left the app unusable with no way into the terminal. `|| true` is deliberate:
+        # the guard must never be the reason a launch fails.
+        "/opt/node/bin/node " + PREFLIGHT + " || true; "
         "echo $$ > /tmp/dsh-web.pid; exec /usr/local/bin/dsh web --patch " + DSH_WEB_PATCH
         + " --host 127.0.0.1 --port {PORT} --no-open",
     ]
