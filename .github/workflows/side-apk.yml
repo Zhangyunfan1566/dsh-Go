@@ -89,6 +89,25 @@ jobs:
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
 
+      # tawcroot is built from runtime/tawcroot/source.json, which pins NDK 28.2.13676358.
+      # The runner image ships a different one, and build.py refuses a mismatch.
+      - name: Install the pinned NDK
+        run: |
+          set -euo pipefail
+          ndk=$(python3 -c "import json;print(json.load(open('runtime/tawcroot/source.json'))['ndkVersion'])")
+          if [ -d "$ANDROID_HOME/ndk/$ndk" ]; then
+            echo "NDK $ndk already present"
+          else
+            sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$sdkmanager" ] || sdkmanager=$(command -v sdkmanager)
+            yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+            "$sdkmanager" --sdk_root="$ANDROID_HOME" "ndk;$ndk"
+          fi
+          # runtime/tawcroot/build.py reads ANDROID_NDK_HOME first; point it at the pinned tree
+          # so the installed SDK's own NDK version cannot shadow it.
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/ndk/$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -1
+
       # The Dev flavor still needs the packages and the sdk.dir/flutter.sdk pair that
       # build-apk.sh expects; flutter-action exports ANDROID_HOME and FLUTTER_ROOT.
       - name: Dependencies and local.properties
