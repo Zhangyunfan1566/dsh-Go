@@ -9,6 +9,8 @@ DEV_ROOT="${DEV_ROOT:-$HOME/dev}"
 FLUTTER_VERSION="${FLUTTER_VERSION:-3.47.7}"
 FLUTTER_SHA256="${FLUTTER_SHA256:-af7455f540df951184c7953fbe3cf884766e7541dacf8571f9f582db03dd6230}"
 CMDLINE_TOOLS_BUILD="${CMDLINE_TOOLS_BUILD:-13114758}"
+# sdkmanager mirror used when dl.google.com is unreachable (empty = official only)
+ANDROID_SDK_MIRROR="${ANDROID_SDK_MIRROR:-https://mirrors.cloud.tencent.com/AndroidSDK/}"
 SYSTEM_IMAGE="${SYSTEM_IMAGE:-system-images;android-35;google_apis;x86_64}"
 
 JDK_DIR="$DEV_ROOT/jdk-17"
@@ -19,15 +21,25 @@ mkdir -p "$DEV_ROOT" "$DL"
 
 log() { printf '[toolchain %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 
+# download_cached <destination> <url> [fallback...]
+# Tries each URL in turn. A hosted runner reached dl.google.com through a Cloudflare edge
+# that answered 522 on every retry, so one dead origin must not fail the toolchain.
 download_cached() (
-  local destination="$1" url="$2" pending_download
+  local destination="$1" pending_download url
+  shift
   if [ -f "$destination" ]; then return; fi
   pending_download=$(mktemp "$destination.part.XXXXXX")
   trap 'rm -f -- "$pending_download"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o "$pending_download" "$url"
-  mv -T -- "$pending_download" "$destination"
+  for url in "$@"; do
+    if curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o "$pending_download" "$url"; then
+      mv -T -- "$pending_download" "$destination"
+      return 0
+    fi
+    log "download failed, trying the next source: $url"
+  done
+  return 1
 )
 
 install_jdk() {
@@ -66,7 +78,10 @@ install_cmdline_tools() {
   if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then log "cmdline-tools present"; return; fi
   local name="commandlinetools-linux-${CMDLINE_TOOLS_BUILD}_latest.zip"
   log "cmdline-tools: $name"
-  download_cached "$DL/$name" "https://dl.google.com/android/repository/$name"
+  # dl.google.com is the canonical origin; the mirror serves the same build.
+  download_cached "$DL/$name" \
+    "https://dl.google.com/android/repository/$name" \
+    "https://mirrors.cloud.tencent.com/AndroidSDK/$name"
   rm -rf "$DL/cmdline-tools" && mkdir -p "$SDK_DIR/cmdline-tools"
   (cd "$DL" && unzip -q -o "$name")
   rm -rf "$SDK_DIR/cmdline-tools/latest"
@@ -94,10 +109,18 @@ COMPILE_SDK=$(grep -oE 'compileSdkVersion[^0-9]*[0-9]+' "$GRADLE_EXT" | grep -oE
 log "Flutter defaults: compileSdk=$COMPILE_SDK ndk=$NDK_VERSION"
 
 # Building the app requires accepting the Android SDK licenses.
+install_android_sdk() {
+  local packages=("platform-tools" "platforms;android-${COMPILE_SDK:-36}" "build-tools;${COMPILE_SDK:-36}.0.0"
+                  "ndk;${NDK_VERSION}" "cmake;3.22.1" "emulator" "$SYSTEM_IMAGE")
+  # sdkmanager fetches from dl.google.com; a runner whose edge answers 522 needs the mirror.
+  if sdkmanager --sdk_root="$SDK_DIR" "${packages[@]}"; then return 0; fi
+  if [ -z "$ANDROID_SDK_MIRROR" ]; then log "sdkmanager failed and no mirror is configured"; return 1; fi
+  log "sdkmanager failed against dl.google.com; retrying against $ANDROID_SDK_MIRROR"
+  SDK_TEST_BASE_URL="$ANDROID_SDK_MIRROR" sdkmanager --sdk_root="$SDK_DIR" "${packages[@]}"
+}
+
 yes | sdkmanager --sdk_root="$SDK_DIR" --licenses >/dev/null || true
-sdkmanager --sdk_root="$SDK_DIR" \
-  "platform-tools" "platforms;android-${COMPILE_SDK:-36}" "build-tools;${COMPILE_SDK:-36}.0.0" \
-  "ndk;${NDK_VERSION}" "cmake;3.22.1" "emulator" "$SYSTEM_IMAGE"
+install_android_sdk
 
 flutter config --no-analytics --android-sdk "$SDK_DIR" --jdk-dir "$JDK_DIR" >/dev/null
 flutter precache --android
