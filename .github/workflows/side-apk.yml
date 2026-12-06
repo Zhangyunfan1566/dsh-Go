@@ -2,8 +2,13 @@
 #
 # Why this exists: release-apk.yml targets a self-hosted runner (its keystore and companion
 # pack live there), so a fork with no access to that runner had no way to produce a testable
-# APK. This builds the same runtime and the same `--side` package on ubuntu-24.04 and uploads
-# the APK plus its checksum.
+# APK. This builds the same runtime and the same `--side` package on ubuntu-24.04.
+#
+# The toolchain comes from the same actions ci.yml uses on a hosted runner
+# (actions/setup-java, subosito/flutter-action, gradle/actions) rather than from
+# tooling/setup-toolchain.sh: that script pulls Flutter, the JDK and the Android SDK from
+# Chinese mirrors, and a US-hosted runner cannot reach them (flutter-io.cn answers 522,
+# mirrors.tuna.tsinghua.edu.cn times out). DSH_MAVEN_MIRRORS stays off for the same reason.
 #
 # The side package is `...dsh_app.test` with its own data directory: it installs next to the
 # official app and never touches it. It is debug-signed, which is what a side build is for.
@@ -32,6 +37,7 @@ env:
   FLUTTER_VERSION: 3.47.7
   NODE_VERSION: 24.22.1
   GRADLE_VERSION: 9.3.1
+  DSH_MAVEN_MIRRORS: 0
   TZ: Asia/Shanghai
 
 jobs:
@@ -65,21 +71,34 @@ jobs:
           path: runtime/.cache
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
-      # The toolchain the repo pins. setup-toolchain.sh installs into DEV_ROOT and writes
-      # tooling/env.sh with the matching JAVA_HOME/ANDROID_HOME/PATH; we source that file
-      # rather than guessing the layout here.
-      - name: Install the Android toolchain
-        env:
-          DEV_ROOT: ${{ runner.temp }}/dev
-        run: bash tooling/setup-toolchain.sh
+      - name: Set up the JDK
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      # The Dev flavor still needs the packages and the sdk.dir/flutter.sdk pair that
+      # build-apk.sh expects; flutter-action exports ANDROID_HOME and FLUTTER_ROOT.
+      - name: Dependencies and local.properties
+        working-directory: app
+        run: |
+          flutter pub get
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
 
       - name: Build the side APK
-        env:
-          DSH_SIDE_BUILD: 1
-        run: |
-          set -euo pipefail
-          source tooling/env.sh
-          bash tooling/build-apk.sh --side --no-star
+        run: bash tooling/build-apk.sh --side --no-star --no-companion
 
       - name: Collect the APK and its checksum
         run: |
