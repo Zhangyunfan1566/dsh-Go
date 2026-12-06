@@ -87,7 +87,11 @@ class DshProcess(
     fun start(guestEnv: Map<String, String>, binds: List<String> = emptyList(), safe: Boolean = false, phone: Boolean = false, directEngine: Boolean = false, directFailed: Boolean = false, searchOverlay: Boolean = false, authOverlay: Boolean = false, speechOverlay: Boolean = false, tawcEngine: Boolean = false, tawcFailed: Boolean = false, onLaunchMethod: ((Boolean) -> Unit)? = null) {
         check(process == null) { "already started" }
         // tawcroot wins over Direct when both are on; like Direct it needs PRoot's fake hard links gone.
-        val tawcWanted = tawcEngine && !safe
+        // Safe mode is allowed to use tawcroot: the emulated links are readable under tawcroot, so
+        // converting them is exactly what failed there. Refusing tawcroot in safe mode meant the
+        // rescue profile had to convert every link before booting, so a failed conversion took the
+        // terminal away too.
+        val tawcWanted = tawcEngine
         val tawcMissing = if (tawcWanted) TawcrootLaunch.unavailable(context.applicationInfo.nativeLibraryDir, android.os.Build.VERSION.SDK_INT) else null
         val tawcReady = tawcWanted && !tawcFailed && tawcMissing == null
         var selection = if (tawcReady) DirectLaunch.select(rootfs, requested = true, safe = false)
@@ -190,9 +194,16 @@ class DshProcess(
             null
         }
         // tawcroot's stored hard links are only readable under tawcroot: make them files first.
+        // A conversion failure degrades this launch instead of failing it: PRoot and Direct read
+        // the links as dangling files, which is bad but recoverable from the terminal, whereas
+        // failStart() leaves the user with no engine and no terminal at all.
         if (!tawc && TawcrootLinks.pending(rootfs)) {
-            check(cleanup.complete) { "runtime cleanup incomplete; stop the engine and retry" }
-            untangleTawcroot()
+            if (!cleanup.complete) {
+                listener.onLog("[dsh-app] tawcroot links: skipped conversion (runtime cleanup incomplete); " +
+                    "some files from the tawcroot launch may be unreadable this time", "system")
+            } else {
+                untangleTawcroot()
+            }
         }
         if (direct) {
             val plan = DirectLaunch.prepare(rootfs, manifest.abi, argv, env.toMap())
@@ -289,21 +300,36 @@ class DshProcess(
 
     /**
      * PRoot or Direct is next and tawcroot left emulated hard links: turn them into
-     * files ([TawcrootLinks]). Without room this start fails with what to do; nothing
-     * is lost, tawcroot can still read every name.
+     * files ([TawcrootLinks]). Never throws and never fails the start: without room, or on
+     * any IO error (a plugin directory the app cannot write, a name that vanished), the
+     * launch continues with the links in place and says which names may be unreadable.
+     * tawcroot itself can still read every one of them.
      */
     private fun untangleTawcroot() {
         val started = System.nanoTime()
         val result = try {
             TawcrootLinks(rootfs, ::syncFilesystems).run(onSlow = { listener.onTidying(true) })
+        } catch (e: Exception) {
+            // Name the class and the cause: a bare path was all the 2026-12-05 field report had,
+            // and it was impossible to tell EACCES from ENOENT.
+            listener.onLog("[dsh-app] tawcroot links: ${e.javaClass.simpleName}: ${e.message}; " +
+                "some files from the tawcroot launch may be unreadable this time", "system")
+            return
         } finally {
             listener.onTidying(false)
         }
         if (result is TawcrootLinks.Result.NotEnoughSpace) {
-            throw IllegalStateException("files from the tawcroot launch need ${result.need shr 20} MB plus " +
-                "${L2sMigration.MARGIN shr 20} MB spare to switch back, ${result.free shr 20} MB free; free up space or turn tawcroot on again")
+            listener.onLog("[dsh-app] tawcroot links: need ${result.need shr 20} MB plus " +
+                "${L2sMigration.MARGIN shr 20} MB spare, ${result.free shr 20} MB free; " +
+                "some files from the tawcroot launch may be unreadable this time", "system")
+            return
         }
-        listener.onLog("[dsh-app] tawcroot: turned ${(result as TawcrootLinks.Result.Done).names} linked names into files in ${(System.nanoTime() - started) / 1_000_000} ms", "system")
+        val done = result as TawcrootLinks.Result.Done
+        listener.onLog("[dsh-app] tawcroot: turned ${done.names} linked names into files in ${(System.nanoTime() - started) / 1_000_000} ms", "system")
+        if (done.unseen) {
+            listener.onLog("[dsh-app] tawcroot links: some names could not be read and were left linked; " +
+                "they stay readable under tawcroot", "system")
+        }
     }
 
     /** Waits for cleanup and exit reporting; zero waits until completion. */
